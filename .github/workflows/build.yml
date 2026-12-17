@@ -1,0 +1,156 @@
+# Compila MBStudio91 PoliMetro su GitHub a ogni aggiornamento del ramo main:
+#  - Mac: VST3 + AU + app, binario universale (Apple Silicon e Intel), firma ad hoc, controllo con pluginval
+#  - Windows: VST3 + app (x64)
+#  - Linux: VST3 + app, prove del motore, foto del pannello e del display del Push
+# I file pronti vengono pubblicati nella pagina "Releases" del repository: non serve scaricare i sorgenti.
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: macOS universale
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configura
+        run: cmake -S . -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+      - name: Compila
+        run: cmake --build build --config Release --target PoliMetro_VST3 PoliMetro_AU PoliMetro_Standalone -- -quiet
+      - name: Firma ad hoc e comprimi
+        run: |
+          cd "build/PoliMetro_artefacts/Release"
+          codesign --force --deep -s - "VST3/PoliMetro.vst3"
+          codesign --force --deep -s - "AU/PoliMetro.component"
+          codesign --force --deep -s - "Standalone/PoliMetro.app"
+          ditto -c -k --keepParent "VST3/PoliMetro.vst3"      "PoliMetro-VST3-mac.zip"
+          ditto -c -k --keepParent "AU/PoliMetro.component"   "PoliMetro-AU-mac.zip"
+          ditto -c -k --keepParent "Standalone/PoliMetro.app" "PoliMetro-App-mac.zip"
+      - name: Controllo con pluginval
+        env:
+          POLIMETRO_NO_PAD: "1"
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_macOS.zip
+          unzip -q pv.zip
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --validate-in-process --skip-gui-tests "build/PoliMetro_artefacts/Release/VST3/PoliMetro.vst3"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: build/PoliMetro_artefacts/Release/*.zip
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configura
+        run: cmake -S . -B build -A x64
+      - name: Compila
+        run: cmake --build build --config Release --target PoliMetro_VST3 PoliMetro_Standalone engine_test
+      - name: Prove del motore
+        run: build/Release/engine_test.exe check
+      - name: Comprimi
+        shell: pwsh
+        run: |
+          $r = "build/PoliMetro_artefacts/Release"
+          Compress-Archive -Path "$r/VST3/PoliMetro.vst3" -DestinationPath "PoliMetro-VST3-win.zip"
+          Compress-Archive -Path "$r/Standalone/PoliMetro.exe" -DestinationPath "PoliMetro-App-win.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: "*.zip"
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dipendenze
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxcomposite-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+      - name: Configura e compila
+        run: |
+          # gli header di FreeType servono gia' in configurazione (juceaide si compila li')
+          export CPATH=/usr/include/freetype2
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPM_SNAPSHOT=ON
+          cmake --build build --target PoliMetro_VST3 PoliMetro_Standalone engine_test PmSnapshot
+      - name: Prove del motore e del Push finto, foto del pannello
+        run: |
+          ./build/engine_test check
+          ./build/engine_test demo PoliMetro-demo-cinque-su-quattro.wav 1 20 128
+          xvfb-run -a ./build/PmSnapshot_artefacts/Release/PmSnapshot foto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foto-e-demo
+          path: |
+            foto/*.png
+            PoliMetro-demo-*.wav
+      - name: Controllo con pluginval
+        # pluginval su Linux a volte si ferma nel proprio RunLoop VST3: il controllo vero e' quello del Mac
+        continue-on-error: true
+        env:
+          POLIMETRO_NO_PAD: "1"
+        run: |
+          curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Linux.zip
+          unzip -q pv.zip
+          xvfb-run -a ./pluginval --strictness-level 10 --validate-in-process --skip-gui-tests "build/PoliMetro_artefacts/Release/VST3/PoliMetro.vst3"
+      - name: Comprimi
+        run: |
+          cd build/PoliMetro_artefacts/Release
+          zip -qr "$GITHUB_WORKSPACE/PoliMetro-VST3-linux.zip" "VST3/PoliMetro.vst3"
+          zip -qj "$GITHUB_WORKSPACE/PoliMetro-App-linux.zip" "Standalone/PoliMetro"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: "PoliMetro-*.zip"
+
+  release:
+    name: Pubblica in Releases
+    # pubblica cio' che e' riuscito: basta che il Mac sia andato a buon fine
+    if: always() && github.ref == 'refs/heads/main' && needs.mac.result == 'success'
+    needs: [mac, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          name: MBStudio91 PoliMetro 0.1.${{ github.run_number }}
+          body: |
+            Compilato automaticamente da GitHub dal commit ${{ github.sha }}.
+
+            **Mac** (Apple Silicon e Intel, macOS 11 o successivo)
+            - PoliMetro-VST3-mac.zip: estrai e copia in ~/Library/Audio/Plug-Ins/VST3/
+            - PoliMetro-AU-mac.zip: estrai e copia in ~/Library/Audio/Plug-Ins/Components/
+            - PoliMetro-App-mac.zip: versione autonoma, va in Applicazioni
+            Il plugin non è firmato da Apple: dopo averlo copiato, nel Terminale
+            `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/PoliMetro.vst3 ~/Library/Audio/Plug-Ins/Components/PoliMetro.component /Applications/PoliMetro.app`
+
+            **Windows** (64 bit)
+            - PoliMetro-VST3-win.zip: estrai e copia la cartella "PoliMetro.vst3" in C:\Program Files\Common Files\VST3\
+            - PoliMetro-App-win.zip: versione autonoma (PoliMetro.exe)
+
+            **Linux** (64 bit)
+            - PoliMetro-VST3-linux.zip: estrai in ~/.vst3/
+            - PoliMetro-App-linux.zip: versione autonoma
+
+            **Ascolto**
+            - PoliMetro-demo-cinque-su-quattro.wav: 20 secondi del pattern 1, reso dal motore senza DAW
+          files: |
+            dist/*.zip
+            dist/*.wav
+          fail_on_unmatched_files: false
