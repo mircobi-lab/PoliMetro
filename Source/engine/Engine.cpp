@@ -1,6 +1,7 @@
 #include "Engine.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -327,12 +328,16 @@ void DrumVoice::trigger (float velocity, const VoiceParams& p)
 
 float DrumVoice::metalSum()
 {
+    // onde quadre con polyBLEP: gli spigoli senza aliasing (le quadre ingenue riempiono gli acuti di frequenze spurie)
     float s = 0;
     for (int i = 0; i < 6; ++i)
     {
-        metal[i] += metalInc[i];
+        const float d = metalInc[i];
+        metal[i] += d;
         if (metal[i] >= 1.f) metal[i] -= 1.f;
-        s += metal[i] < 0.5f ? 1.f : -1.f;
+        float half = metal[i] + 0.5f;
+        if (half >= 1.f) half -= 1.f;
+        s += (metal[i] < 0.5f ? 1.f : -1.f) + polyBlep (metal[i], d) - polyBlep (half, d);
     }
     return s * (1.f / 6.f);
 }
@@ -381,7 +386,7 @@ void DrumVoice::render (float* l, float* r, int n)
                 f1.tick (m, lp, bp, hp);
                 float lp2, bp2, hp2;
                 f2.tick (hp + nextNoise() * 0.15f, lp2, bp2, hp2);
-                out = (type == Ride ? (bp2 * 0.8f + hp * 0.4f) : (hp2 * 0.9f + bp2 * 0.5f)) * amp * (type == Ride ? 1.0f : 1.5f);
+                out = (type == Ride ? (bp2 * 0.8f + hp * 0.4f) : (hp2 * 0.9f + bp2 * 0.5f)) * amp * (type == Ride ? 1.2f : 1.8f);
                 amp *= coefA;
                 break;
             }
@@ -418,9 +423,46 @@ void DrumVoice::render (float* l, float* r, int n)
 }
 
 //==============================================================================
+Decimator2::Decimator2()
+{
+    constexpr int m = taps / 2;
+    constexpr double fc = 0.22, pi = 3.14159265358979;
+    double sum = 0;
+    double tmp[taps];
+    for (int k = 0; k < taps; ++k)
+    {
+        const double x = k - m;
+        const double sinc = x == 0 ? 2.0 * fc : std::sin (2.0 * pi * fc * x) / (pi * x);
+        const double w = 0.42 - 0.5 * std::cos (2.0 * pi * k / (taps - 1)) + 0.08 * std::cos (4.0 * pi * k / (taps - 1));
+        tmp[k] = sinc * w;
+        sum += tmp[k];
+    }
+    for (int k = 0; k < taps; ++k) h[k] = (float) (tmp[k] / sum);
+}
+
+void Decimator2::reset()
+{
+    std::fill (std::begin (hist), std::end (hist), 0.f);
+    pos = 0;
+}
+
+float Decimator2::process (float a, float b)
+{
+    // storia doppia: la finestra di 63 campioni è sempre contigua in memoria
+    for (float x : { a, b })
+    {
+        hist[pos] = hist[pos + taps] = x;
+        if (++pos >= taps) pos = 0;
+    }
+    const float* w = hist + pos;    // dal più vecchio al più recente
+    float acc = 0;
+    for (int k = 0; k < taps; ++k) acc += h[k] * w[k];
+    return acc;
+}
+
 void BassVoice::prepare (float sampleRate)
 {
-    sr = sampleRate;
+    sr = sampleRate * 2.f;    // oscillatore, filtro e drive al doppio della frequenza
     kill();
 }
 
@@ -449,12 +491,12 @@ void BassVoice::render (float* l, float* r, int n, const BassParams& p)
     const float level = p.level * 0.55f * (1.f + accentAmt * 0.7f) * (p.mute ? 0.f : 1.f);
     const float drive = 1.f + p.drive * 6.f, makeUp = 1.f / (1.f + p.drive * 1.2f);
     const float q1 = 0.55f + p.reso * 11.f;
-    for (int i = 0; i < n; ++i)
+    auto tick = [&]() -> float
     {
         freq = target + (freq - target) * glide;
         ampEnv = gate ? 1.f + (ampEnv - 1.f) * att : ampEnv * rel;
         fEnv *= fdec;
-        if ((i & 15) == 0)
+        if ((ctr++ & 15) == 0)
         {
             cutoffSmooth = p.cutoff + (cutoffSmooth - p.cutoff) * std::pow (smooth, 16.f);
             const float envAmt = p.envmod * (1.f + accentAmt);
@@ -473,7 +515,13 @@ void BassVoice::render (float* l, float* r, int n, const BassParams& p)
         filt1.tick (osc, lp, bp, hp);
         filt2.tick (lp, lp2, bp2, hp2);
         float y = lp2 + std::sin (twoPi * subPhase) * p.sub * 0.8f;
-        y = softClip (y * drive) * makeUp * ampEnv * level;
+        return softClip (y * drive) * makeUp * ampEnv * level;
+    };
+    for (int i = 0; i < n; ++i)
+    {
+        const float a = tick();
+        const float b = tick();
+        const float y = dec.process (a, b);
         l[i] += y; r[i] += y;
     }
     if (! gate && ampEnv < 1e-5f) active = false;

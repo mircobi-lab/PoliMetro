@@ -89,17 +89,34 @@ private:
     float metalSum();
 };
 
+// Decimatore 2:1 a fase lineare (63 prese, finestra di Blackman, taglio a 0,22 della frequenza interna):
+// il basso lavora al doppio della frequenza della DAW e torna giù senza aliasing udibile.
+class Decimator2
+{
+public:
+    Decimator2();
+    void reset();
+    float process (float a, float b);    // due campioni interni -> uno in uscita
+private:
+    static constexpr int taps = 63;
+    float h[taps] {};
+    float hist[taps * 2] {};
+    int pos = 0;
+};
+
 class BassVoice
 {
 public:
     void prepare (float sampleRate);
     void noteOn (int note, bool accent, bool legato, const BassParams&);
     void noteOff() { gate = false; }
-    void kill() { gate = false; ampEnv = 0; active = false; filt1.reset(); filt2.reset(); }
+    void kill() { gate = false; ampEnv = 0; active = false; filt1.reset(); filt2.reset(); dec.reset(); }
     void render (float* l, float* r, int n, const BassParams&);
     bool isActive() const { return active; }
 private:
-    float sr = 48000, phase = 0, subPhase = 0, freq = 110, target = 110, ampEnv = 0, fEnv = 0, accentAmt = 0, cutoffSmooth = 400;
+    Decimator2 dec;
+    int ctr = 0;
+    float sr = 96000, phase = 0, subPhase = 0, freq = 110, target = 110, ampEnv = 0, fEnv = 0, accentAmt = 0, cutoffSmooth = 400;
     bool gate = false, active = false;
     Svf filt1, filt2;
 };

@@ -15,22 +15,24 @@ using namespace pm;
 static int failures = 0;
 #define CHECK(cond, ...) do { if (! (cond)) { ++failures; std::printf ("ERRORE: " __VA_ARGS__); std::printf ("\n"); } } while (0)
 
+// WAV PCM 24 bit stereo (il formato di consegna da studio; il motore calcola in virgola mobile a 32 bit)
 static void writeWav (const char* path, const std::vector<float>& l, const std::vector<float>& r, int sr)
 {
     FILE* f = std::fopen (path, "wb");
     if (f == nullptr) { std::printf ("non riesco a scrivere %s\n", path); return; }
-    const uint32_t n = (uint32_t) l.size(), dataBytes = n * 4;
+    const uint32_t n = (uint32_t) l.size(), dataBytes = n * 6;
     auto u32 = [f] (uint32_t v) { std::fwrite (&v, 4, 1, f); };
     auto u16 = [f] (uint16_t v) { std::fwrite (&v, 2, 1, f); };
     std::fwrite ("RIFF", 1, 4, f); u32 (36 + dataBytes); std::fwrite ("WAVEfmt ", 1, 8, f);
-    u32 (16); u16 (1); u16 (2); u32 ((uint32_t) sr); u32 ((uint32_t) sr * 4); u16 (4); u16 (16);
+    u32 (16); u16 (1); u16 (2); u32 ((uint32_t) sr); u32 ((uint32_t) sr * 6); u16 (6); u16 (24);
     std::fwrite ("data", 1, 4, f); u32 (dataBytes);
-    for (uint32_t i = 0; i < n; ++i)
+    auto put24 = [f] (float x)
     {
-        const int16_t a = (int16_t) std::lround (std::fmax (-1.f, std::fmin (1.f, l[i])) * 32767.f);
-        const int16_t b = (int16_t) std::lround (std::fmax (-1.f, std::fmin (1.f, r[i])) * 32767.f);
-        std::fwrite (&a, 2, 1, f); std::fwrite (&b, 2, 1, f);
-    }
+        const int32_t v = (int32_t) std::lround (std::fmax (-1.f, std::fmin (1.f, x)) * 8388607.f);
+        const uint8_t b[3] = { (uint8_t) (v & 0xff), (uint8_t) ((v >> 8) & 0xff), (uint8_t) ((v >> 16) & 0xff) };
+        std::fwrite (b, 1, 3, f);
+    };
+    for (uint32_t i = 0; i < n; ++i) { put24 (l[i]); put24 (r[i]); }
     std::fclose (f);
 }
 
@@ -156,6 +158,7 @@ int main (int argc, char** argv)
     if (argc > 2 && std::strcmp (argv[1], "demo") == 0)
     {
         Runner r;
+        if (const char* rate = std::getenv ("PM_RATE")) r.sr = std::atoi (rate);
         r.e.prepare (r.sr);
         r.e.currentPattern.store (argc > 3 ? std::atoi (argv[3]) - 1 : 0);
         r.e.internalRun.store (true);
